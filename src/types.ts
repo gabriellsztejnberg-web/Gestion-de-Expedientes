@@ -23,6 +23,8 @@ export const ANEXOS: { id: AnexoTipo; label: string }[] = [
   { id: 'otros', label: 'OTROS' }
 ];
 
+export type PrioridadExpediente = 'urgente' | 'alta' | 'media' | 'baja';
+
 export interface Case {
   id: string;
   numero: string; // GDE
@@ -43,7 +45,30 @@ export interface Case {
   fechaPlanillaObs?: string | null;
   destinoExterno?: string;
   isInternal: boolean;
+  prioridad?: PrioridadExpediente;
 }
+
+// Función auxiliar para determinar la prioridad efectiva de un expediente
+export const getEffectivePriority = (c: Case): PrioridadExpediente => {
+  if (c.prioridad) return c.prioridad;
+  
+  // Si tiene planilla de observaciones o está en 'obs'
+  if (c.instancia === 'obs') {
+    if (c.fechaPlanillaObs) {
+      const days = Math.floor((new Date().getTime() - new Date(c.fechaPlanillaObs).getTime()) / (1000 * 3600 * 24));
+      if (days > 15) return 'urgente';
+    }
+    return 'alta';
+  }
+
+  // Antigüedad desde última modificación
+  if (c.ultimaModificacion) {
+    const days = Math.floor((new Date().getTime() - new Date(c.ultimaModificacion).getTime()) / (1000 * 3600 * 24));
+    if (days > 30) return 'alta';
+  }
+
+  return 'media';
+};
 
 export interface Mail {
   id: string;
@@ -429,4 +454,3 @@ export interface EmpresaControlDerrame {
   responsable?: string;
   contacto?: string;
 }
-
