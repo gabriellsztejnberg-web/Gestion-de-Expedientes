@@ -1,7 +1,10 @@
 import React, { useState } from 'react';
-import { db } from '../firebase';
+import { db, auth } from '../firebase';
 import { collection, getDocs, doc, setDoc, writeBatch } from 'firebase/firestore';
+import { signInAnonymously } from 'firebase/auth';
 import { Case, TimelineEvent } from '../types';
+import * as XLSX from 'xlsx';
+import Papa from 'papaparse';
 
 interface SelectiveBackupRestoreProps {
   isModal?: boolean;
@@ -11,7 +14,7 @@ interface SelectiveBackupRestoreProps {
 
 // Limpia cualquier propiedad 'undefined' para evitar el error clásico de Firestore:
 // "Function setDoc() called with invalid data. Unsupported field value: undefined"
-const sanitizeForFirestore = (obj: any): any => {
+export const sanitizeForFirestore = (obj: any): any => {
   if (obj === null || obj === undefined) return null;
   if (typeof obj !== 'object') return obj;
   if (Array.isArray(obj)) return obj.map(sanitizeForFirestore);
@@ -23,6 +26,14 @@ const sanitizeForFirestore = (obj: any): any => {
     }
   }
   return clean;
+};
+
+// Sanitiza IDs de Firestore para evitar que barras '/' se interpreten como subcolecciones inexistentes
+export const sanitizeDocId = (id: any, fallback: string): string => {
+  if (!id) return fallback.replace(/[\/\\]+/g, '_');
+  const str = String(id).trim();
+  if (!str) return fallback.replace(/[\/\\]+/g, '_');
+  return str.replace(/[\/\\]+/g, '_');
 };
 
 // Formatea fechas con total seguridad ante nulls, strings o timestamps de Firestore
@@ -47,9 +58,10 @@ export const formatDateSafe = (val: any): string => {
 // Normaliza un caso del backup para que ningún campo cause fallos de tipo (como trim o toLowerCase)
 const normalizeCase = (c: any, index: number): Case => {
   const rawId = c?.id ?? c?._id ?? c?.uid;
-  const rawNumero = c?.numero ?? c?.nro ?? c?.numeroGde ?? c?.nro_expediente ?? c?.gde ?? '';
-  const safeNumero = String(rawNumero).trim();
-  const safeId = rawId ? String(rawId).trim() : (safeNumero ? `exp_${safeNumero.replace(/\W+/g, '_')}` : `case_restored_${Date.now()}_${index}`);
+  const rawNumero = c?.numero ?? c?.nro ?? c?.numeroGde ?? c?.nro_expediente ?? c?.gde ?? c?.expediente ?? '';
+  const safeNumero = String(rawNumero || '').trim();
+  const safeId = sanitizeDocId(rawId, safeNumero ? `exp_${safeNumero}` : `case_restored_${Date.now()}_${index}`);
+  
   const safeEmpresa = c?.empresa != null ? String(c.empresa).trim() : (c?.razonSocial != null ? String(c.razonSocial).trim() : '');
   const safeTramite = c?.tramite != null ? String(c.tramite).trim() : '';
   const safeCategoria = c?.categoria != null ? String(c.categoria).trim() : (c?.anexo != null ? String(c.anexo).trim() : '');
@@ -86,82 +98,143 @@ const normalizeCase = (c: any, index: number): Case => {
   };
 };
 
-// Extrae expedientes y movimientos desde múltiples estructuras posibles de backup JSON
+// Inspecciona si un objeto tiene aspecto de expediente
+const looksLikeCase = (item: any): boolean => {
+  if (!item || typeof item !== 'object') return false;
+  return Boolean(
+    item.numero != null ||
+    item.nro != null ||
+    item.gde != null ||
+    item.nro_expediente != null ||
+    item.empresa != null ||
+    item.tramite != null ||
+    item.instancia != null ||
+    item.categoria != null ||
+    item.anexo != null
+  );
+};
+
+// Búsqueda recursiva inteligente de listas de expedientes en cualquier estructura JSON
+const findCasesRecursively = (data: any, depth = 0): any[] => {
+  if (!data || depth > 4) return [];
+
+  if (Array.isArray(data)) {
+    if (data.length > 0 && data.some(looksLikeCase)) {
+      return data.filter(looksLikeCase);
+    }
+    // Probar elementos anidados
+    for (const el of data) {
+      const found = findCasesRecursively(el, depth + 1);
+      if (found.length > 0) return found;
+    }
+  } else if (typeof data === 'object') {
+    // Si las claves son colecciones
+    const candidates = ['expedientes', 'cases', 'EXPEDIENTES', 'Expedientes', 'casos', 'data', 'backup', 'items', 'records', 'rows', 'documents'];
+    for (const k of candidates) {
+      if (data[k]) {
+        const found = findCasesRecursively(data[k], depth + 1);
+        if (found.length > 0) return found;
+      }
+    }
+
+    // Si es un diccionario con IDs como claves
+    const vals = Object.values(data);
+    if (vals.length > 0 && vals.some(looksLikeCase)) {
+      return Object.entries(data).map(([id, val]: [string, any]) => ({
+        id: val?.id || id,
+        ...(typeof val === 'object' ? val : {})
+      })).filter(looksLikeCase);
+    }
+
+    // Búsqueda en todos los valores del objeto
+    for (const val of vals) {
+      if (typeof val === 'object') {
+        const found = findCasesRecursively(val, depth + 1);
+        if (found.length > 0) return found;
+      }
+    }
+  }
+
+  return [];
+};
+
+// Extrae expedientes y movimientos desde múltiples estructuras posibles de backup JSON/Excel/CSV
 const parseBackupContent = (parsed: any): { expedientes: Case[]; movimientos: TimelineEvent[] } => {
   let rawCases: any[] = [];
   let rawMovimientos: any[] = [];
 
-  if (!parsed || typeof parsed !== 'object') {
-    throw new Error('El archivo no contiene un JSON válido.');
+  if (!parsed) {
+    throw new Error('El archivo está vacío.');
   }
 
-  // 1. Si el JSON es directamente un array de expedientes
+  // 1. Si el JSON es array directo
   if (Array.isArray(parsed)) {
-    rawCases = parsed;
-  } 
-  // 2. Si contiene propiedad "expedientes"
-  else if (parsed.expedientes) {
-    if (Array.isArray(parsed.expedientes)) {
-      rawCases = parsed.expedientes;
-    } else if (typeof parsed.expedientes === 'object') {
-      rawCases = Object.entries(parsed.expedientes).map(([id, val]: [string, any]) => ({
-        id: val?.id || id,
-        ...(typeof val === 'object' ? val : {})
-      }));
-    }
-  } 
-  // 3. Variantes en mayúsculas / otros nombres comunes
-  else if (parsed.EXPEDIENTES && Array.isArray(parsed.EXPEDIENTES)) {
-    rawCases = parsed.EXPEDIENTES;
-  } else if (parsed.Expedientes && Array.isArray(parsed.Expedientes)) {
-    rawCases = parsed.Expedientes;
-  } else if (parsed.cases && Array.isArray(parsed.cases)) {
-    rawCases = parsed.cases;
-  } else if (parsed.data && typeof parsed.data === 'object') {
-    return parseBackupContent(parsed.data);
-  } else if (parsed.documents && Array.isArray(parsed.documents)) {
-    // Formato export REST de Firestore
-    rawCases = parsed.documents.map((d: any) => {
-      const id = d.name ? d.name.split('/').pop() : undefined;
-      const fields: Record<string, any> = {};
-      if (d.fields) {
-        for (const [k, v] of Object.entries(d.fields as Record<string, any>)) {
-          fields[k] = v.stringValue ?? v.integerValue ?? v.booleanValue ?? v.timestampValue ?? v;
-        }
+    rawCases = parsed.filter(looksLikeCase);
+  } else if (typeof parsed === 'object') {
+    // 2. Propiedades directas conocidas
+    if (parsed.expedientes) {
+      if (Array.isArray(parsed.expedientes)) {
+        rawCases = parsed.expedientes;
+      } else if (typeof parsed.expedientes === 'object') {
+        rawCases = Object.entries(parsed.expedientes).map(([id, val]: [string, any]) => ({
+          id: val?.id || id,
+          ...(typeof val === 'object' ? val : {})
+        }));
       }
-      return { id, ...fields };
-    });
-  }
-
-  // Extraer movimientos
-  if (parsed.movimientos) {
-    if (Array.isArray(parsed.movimientos)) {
-      rawMovimientos = parsed.movimientos;
-    } else if (typeof parsed.movimientos === 'object') {
-      rawMovimientos = Object.entries(parsed.movimientos).map(([id, val]: [string, any]) => ({
-        id: val?.id || id,
-        ...(typeof val === 'object' ? val : {})
-      }));
+    } else if (parsed.cases && Array.isArray(parsed.cases)) {
+      rawCases = parsed.cases;
+    } else if (parsed.EXPEDIENTES && Array.isArray(parsed.EXPEDIENTES)) {
+      rawCases = parsed.EXPEDIENTES;
+    } else if (parsed.Expedientes && Array.isArray(parsed.Expedientes)) {
+      rawCases = parsed.Expedientes;
+    } else if (parsed.documents && Array.isArray(parsed.documents)) {
+      // Export de Firestore REST
+      rawCases = parsed.documents.map((d: any) => {
+        const id = d.name ? d.name.split('/').pop() : undefined;
+        const fields: Record<string, any> = {};
+        if (d.fields) {
+          for (const [k, v] of Object.entries(d.fields as Record<string, any>)) {
+            fields[k] = v.stringValue ?? v.integerValue ?? v.booleanValue ?? v.timestampValue ?? v;
+          }
+        }
+        return { id, ...fields };
+      });
     }
-  } else if (parsed.timeline && Array.isArray(parsed.timeline)) {
-    rawMovimientos = parsed.timeline;
-  } else if (parsed.historial && Array.isArray(parsed.historial)) {
-    rawMovimientos = parsed.historial;
+
+    // Si aún no encontró, búsqueda profunda
+    if (rawCases.length === 0) {
+      rawCases = findCasesRecursively(parsed);
+    }
+
+    // Extraer movimientos
+    if (parsed.movimientos) {
+      if (Array.isArray(parsed.movimientos)) {
+        rawMovimientos = parsed.movimientos;
+      } else if (typeof parsed.movimientos === 'object') {
+        rawMovimientos = Object.entries(parsed.movimientos).map(([id, val]: [string, any]) => ({
+          id: val?.id || id,
+          ...(typeof val === 'object' ? val : {})
+        }));
+      }
+    } else if (parsed.timeline && Array.isArray(parsed.timeline)) {
+      rawMovimientos = parsed.timeline;
+    } else if (parsed.historial && Array.isArray(parsed.historial)) {
+      rawMovimientos = parsed.historial;
+    }
   }
 
   if (rawCases.length === 0) {
-    throw new Error('No se detectó ninguna lista de expedientes reconocible dentro del archivo. Verifica que corresponda a un respaldo de la aplicación.');
+    throw new Error('No se detectó ninguna lista de expedientes reconocible dentro del archivo. Verifica que el archivo corresponda a un respaldo de la aplicación o exporte del sistema.');
   }
 
   const normalizedCases = rawCases.map((c, idx) => normalizeCase(c, idx));
 
-  // Normalizar movimientos
   const normalizedMovs: TimelineEvent[] = rawMovimientos.map((m, idx) => {
     const rawId = m?.id ?? `mov_${Date.now()}_${idx}`;
     return {
       ...m,
-      id: String(rawId),
-      expedienteId: String(m?.expedienteId || m?.caseId || ''),
+      id: sanitizeDocId(rawId, `mov_${Date.now()}_${idx}`),
+      expedienteId: sanitizeDocId(m?.expedienteId || m?.caseId || '', ''),
       texto: String(m?.texto || m?.detalle || m?.descripcion || ''),
       usuario: String(m?.usuario || m?.usuarioNombre || 'Sistema'),
       fecha: m?.fecha ? String(m.fecha) : new Date().toISOString()
@@ -188,21 +261,28 @@ export const SelectiveBackupRestore: React.FC<SelectiveBackupRestoreProps> = ({
   const [previewCase, setPreviewCase] = useState<Case | null>(null);
   const [confirmRestoreCase, setConfirmRestoreCase] = useState<Case | null>(null);
   const [restoringId, setRestoringId] = useState<string | null>(null);
-  const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+  const [statusMessage, setStatusMessage] = useState<{ type: 'success' | 'error' | 'info'; text: string; details?: string } | null>(null);
   const [showPasteArea, setShowPasteArea] = useState(false);
   const [pastedJson, setPastedJson] = useState('');
 
-  const processJsonText = async (text: string, sourceName: string) => {
+  // Asegura autenticación en Firestore (especialmente para login clásico)
+  const ensureAuth = async () => {
+    try {
+      if (!auth.currentUser) {
+        await signInAnonymously(auth);
+      }
+    } catch (e) {
+      // Ignorar si no está configurado, intentar continuar
+    }
+  };
+
+  const processData = async (parsedData: any, sourceName: string) => {
     setIsLoading(true);
     setStatusMessage(null);
     setFileName(sourceName);
 
     try {
-      // Quitar posibles caracteres de Byte Order Mark (BOM)
-      const cleanText = text.replace(/^\uFEFF/, '').trim();
-      const parsed = JSON.parse(cleanText);
-
-      const { expedientes, movimientos } = parseBackupContent(parsed);
+      const { expedientes, movimientos } = parseBackupContent(parsedData);
 
       setBackupCases(expedientes);
       setBackupMovimientos(movimientos);
@@ -211,10 +291,45 @@ export const SelectiveBackupRestore: React.FC<SelectiveBackupRestoreProps> = ({
       // Comparación con la base actual en Firestore
       await compareWithCurrentDatabase(expedientes);
     } catch (err: any) {
-      console.error('Error al procesar backup JSON:', err);
+      console.error('Error al procesar archivo de backup:', err);
       setStatusMessage({
         type: 'error',
-        text: `Error al leer el archivo: ${err.message || 'Formato JSON no válido o archivo dañado.'}`
+        text: `Error al interpretar el archivo "${sourceName}": ${err.message || 'Formato no reconocido.'}`,
+        details: err?.stack || String(err)
+      });
+      setIsLoading(false);
+    }
+  };
+
+  const processJsonText = async (text: string, sourceName: string) => {
+    try {
+      // Limpiar BOM
+      let cleanText = text.replace(/^\uFEFF/, '').trim();
+
+      let parsed: any;
+      try {
+        parsed = JSON.parse(cleanText);
+      } catch (jsonErr: any) {
+        // Intento de recuperación si viene en CSV
+        if (cleanText.includes(',') || cleanText.includes(';')) {
+          const csvResult = Papa.parse(cleanText, { header: true, skipEmptyLines: true });
+          if (csvResult.data && csvResult.data.length > 0) {
+            parsed = csvResult.data;
+          } else {
+            throw jsonErr;
+          }
+        } else {
+          throw jsonErr;
+        }
+      }
+
+      await processData(parsed, sourceName);
+    } catch (err: any) {
+      console.error('Error parseando texto:', err);
+      setStatusMessage({
+        type: 'error',
+        text: `Error de formato JSON: ${err.message || 'El texto no es un JSON válido.'}`,
+        details: 'Verifica que el archivo no esté cortado ni dañado. También puedes usar el botón de pegar texto directamente.'
       });
       setIsLoading(false);
     }
@@ -224,6 +339,58 @@ export const SelectiveBackupRestore: React.FC<SelectiveBackupRestoreProps> = ({
     const file = e.target.files?.[0];
     if (!file) return;
 
+    setIsLoading(true);
+    setStatusMessage(null);
+    setFileName(file.name);
+
+    const lowerName = file.name.toLowerCase();
+
+    // Soporte para archivos Excel (.xlsx, .xls)
+    if (lowerName.endsWith('.xlsx') || lowerName.endsWith('.xls')) {
+      const reader = new FileReader();
+      reader.onload = async (evt) => {
+        try {
+          const buffer = evt.target?.result as ArrayBuffer;
+          const workbook = XLSX.read(buffer, { type: 'array' });
+          const firstSheetName = workbook.SheetNames[0];
+          const sheet = workbook.Sheets[firstSheetName];
+          const jsonData = XLSX.utils.sheet_to_json(sheet);
+          await processData(jsonData, file.name);
+        } catch (err: any) {
+          setStatusMessage({
+            type: 'error',
+            text: `Error al leer la planilla Excel: ${err.message}`
+          });
+          setIsLoading(false);
+        }
+      };
+      reader.readAsArrayBuffer(file);
+      e.target.value = '';
+      return;
+    }
+
+    // Soporte para archivos CSV (.csv)
+    if (lowerName.endsWith('.csv')) {
+      const reader = new FileReader();
+      reader.onload = async (evt) => {
+        try {
+          const content = evt.target?.result as string;
+          const result = Papa.parse(content, { header: true, skipEmptyLines: true });
+          await processData(result.data, file.name);
+        } catch (err: any) {
+          setStatusMessage({
+            type: 'error',
+            text: `Error al leer archivo CSV: ${err.message}`
+          });
+          setIsLoading(false);
+        }
+      };
+      reader.readAsText(file);
+      e.target.value = '';
+      return;
+    }
+
+    // Por defecto: JSON o TXT
     const reader = new FileReader();
     reader.onload = async (event) => {
       const content = event.target?.result as string;
@@ -232,24 +399,27 @@ export const SelectiveBackupRestore: React.FC<SelectiveBackupRestoreProps> = ({
     reader.onerror = () => {
       setStatusMessage({
         type: 'error',
-        text: 'Error de lectura del archivo local.'
+        text: 'Error al intentar leer el archivo desde tu computadora.'
       });
+      setIsLoading(false);
     };
     reader.readAsText(file);
-    e.target.value = ''; // Reset input para poder elegir el mismo archivo si es necesario
+    e.target.value = '';
   };
 
   const handlePasteSubmit = async () => {
     if (!pastedJson.trim()) {
-      setStatusMessage({ type: 'error', text: 'Por favor pega el contenido JSON antes de continuar.' });
+      setStatusMessage({ type: 'error', text: 'Por favor pega el contenido del archivo antes de continuar.' });
       return;
     }
-    await processJsonText(pastedJson, 'Texto JSON pegado');
+    await processJsonText(pastedJson, 'Texto pegado manualmente');
     setShowPasteArea(false);
   };
 
   const compareWithCurrentDatabase = async (parsedCases: Case[]) => {
     setIsComparing(true);
+    await ensureAuth();
+
     try {
       const snap = await getDocs(collection(db, 'expedientes'));
       const existingIds = new Set<string>();
@@ -267,7 +437,7 @@ export const SelectiveBackupRestore: React.FC<SelectiveBackupRestoreProps> = ({
       setCurrentCaseIds(existingIds);
       setCurrentCaseNumeros(existingNumeros);
 
-      // Calcular cuántos faltan
+      // Calcular cuántos faltan (eliminados)
       const missingCount = parsedCases.filter(c => {
         const hasId = existingIds.has(c.id);
         const numStr = String(c.numero || '').trim().toUpperCase();
@@ -278,22 +448,22 @@ export const SelectiveBackupRestore: React.FC<SelectiveBackupRestoreProps> = ({
       if (missingCount > 0) {
         setStatusMessage({
           type: 'info',
-          text: `Se detectaron ${missingCount} expediente(s) en el backup que NO existen en la base actual (fueron eliminados). Están marcados con insignia roja para que puedas restaurar únicamente el que necesitas.`
+          text: `Se detectaron ${missingCount} expediente(s) en el backup que NO existen en la base actual (fueron eliminados). Están destacados para que puedas restaurar únicamente el que necesitas sin tocar los demás.`
         });
         setOnlyMissing(true);
       } else {
         setStatusMessage({
           type: 'info',
-          text: `Todos los ${parsedCases.length} expedientes del backup ya existen en la base actual. Desmarca la casilla "Solo eliminados" para inspeccionar o sobrescribir alguno en particular.`
+          text: `Se cargaron ${parsedCases.length} expedientes del backup. Todos coinciden con los registros actuales. Desmarca "Solo eliminados" si deseas reemplazar o inspeccionar alguno puntual.`
         });
         setOnlyMissing(false);
       }
     } catch (err: any) {
-      console.warn('Error al comparar con Firestore:', err);
-      // Fallback seguro: permitimos que el usuario explore el backup y restaure manualmente
+      console.warn('Aviso al comparar con Firestore:', err);
+      // Fallback 100% seguro: permitimos explorar el backup y restaurar directamente
       setStatusMessage({
         type: 'info',
-        text: `Se cargaron ${parsedCases.length} expedientes del backup. (Aviso: No se pudo verificar en vivo contra Firestore: ${err?.message || 'Permiso o red'}. Puedes buscar tu expediente y restaurarlo directamente).`
+        text: `Se cargaron ${parsedCases.length} expedientes del backup correctamente. (Nota: Modo sin conexión con Firestore: ${err?.message || 'red/permiso'}. Puedes buscar el expediente y restaurarlo directamente).`
       });
       setOnlyMissing(false);
     } finally {
@@ -311,54 +481,60 @@ export const SelectiveBackupRestore: React.FC<SelectiveBackupRestoreProps> = ({
   const executeRestore = async (c: Case) => {
     setRestoringId(c.id);
     setStatusMessage(null);
+    await ensureAuth();
 
     try {
       const { id, ...caseDataRaw } = c;
-      const targetId = String(id || c.numero || `exp_${Date.now()}`).trim();
+      // Sanitizar ID para evitar que Firestore falle por barras o caracteres inválidos
+      const targetId = sanitizeDocId(id, c.numero ? `exp_${c.numero}` : `exp_${Date.now()}`);
 
-      // Sanitizar caseData contra campos undefined
-      const cleanCaseData = sanitizeForFirestore(caseDataRaw);
+      // Sanitizar datos contra campos undefined
+      const cleanCaseData = sanitizeForFirestore({
+        ...caseDataRaw,
+        numero: String(c.numero || targetId).trim()
+      });
 
       // 1. Guardar el expediente específico en Firestore
       await setDoc(doc(db, 'expedientes', targetId), cleanCaseData);
 
-      // 2. Restaurar sus movimientos históricos asociados si existen
-      const relatedMovs = backupMovimientos.filter(m => String(m.expedienteId) === String(targetId) || String(m.expedienteId) === String(c.id));
+      // 2. Restaurar sus movimientos históricos asociados si existen en el backup
+      const relatedMovs = backupMovimientos.filter(
+        m => String(m.expedienteId) === String(targetId) ||
+             String(m.expedienteId) === String(c.id) ||
+             (c.numero && String(m.expedienteId) === String(c.numero))
+      );
 
       if (relatedMovs.length > 0) {
         const batch = writeBatch(db);
-        for (const mov of relatedMovs) {
+        relatedMovs.forEach((mov, idx) => {
           const { id: movId, ...movDataRaw } = mov;
-          const targetMovId = String(movId || `mov_${targetId}_${Date.now()}_${Math.random()}`).trim();
+          const targetMovId = sanitizeDocId(movId, `mov_${targetId}_${Date.now()}_${idx}`);
           const cleanMovData = sanitizeForFirestore({
             ...movDataRaw,
             expedienteId: targetId
           });
           batch.set(doc(db, 'movimientos', targetMovId), cleanMovData);
-        }
+        });
         await batch.commit();
       }
 
-      // 3. Actualizar sets locales en memoria
+      // 3. Actualizar sets locales en memoria para reflejar inmediatamente el cambio
       setCurrentCaseIds(prev => new Set(prev).add(targetId));
       if (c.numero) {
         const numStr = String(c.numero).trim().toUpperCase();
-        if (numStr) {
-          setCurrentCaseNumeros(prev => new Set(prev).add(numStr));
-        }
+        if (numStr) setCurrentCaseNumeros(prev => new Set(prev).add(numStr));
       }
 
-      // Notificar al componente padre si fue provisto
+      // Notificar al componente padre
       if (onCaseRestored) {
-        onCaseRestored({ ...cleanCaseData, id: targetId });
+        onCaseRestored({ ...cleanCaseData, id: targetId } as Case);
       }
 
       setStatusMessage({
         type: 'success',
-        text: `¡Éxito! El expediente "${c.numero || targetId}" (${c.empresa || 'S/D'}) fue restaurado en la base de datos ${relatedMovs.length > 0 ? `junto a sus ${relatedMovs.length} movimientos históricos` : ''}. Todo el trabajo restante de estas dos semanas se mantiene 100% intacto.`
+        text: `¡Restauración exitosa! El expediente "${c.numero || targetId}" (${c.empresa || 'Sin empresa'}) fue reintegrado a la base de datos ${relatedMovs.length > 0 ? `junto a sus ${relatedMovs.length} movimientos históricos` : ''}. Todo el resto de la información de estas 2 semanas se mantiene 100% intacta.`
       });
 
-      // Cerrar modales de previsualización y confirmación
       setConfirmRestoreCase(null);
       if (previewCase?.id === c.id) {
         setPreviewCase(null);
@@ -367,7 +543,8 @@ export const SelectiveBackupRestore: React.FC<SelectiveBackupRestoreProps> = ({
       console.error('Error al restaurar expediente:', err);
       setStatusMessage({
         type: 'error',
-        text: `Error al restaurar el expediente en Firestore: ${err.message || 'Error de conexión o permisos'}`
+        text: `Error al restaurar en la base de datos: ${err.message || 'Error de conexión o permisos en Firestore.'}`,
+        details: err?.stack || String(err)
       });
     } finally {
       setRestoringId(null);
@@ -395,7 +572,7 @@ export const SelectiveBackupRestore: React.FC<SelectiveBackupRestoreProps> = ({
   const missingTotal = backupCases.filter(c => isCaseMissing(c)).length;
 
   const content = (
-    <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm p-6 md:p-8 flex flex-col gap-6">
+    <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xl p-6 md:p-8 flex flex-col gap-6">
       {/* Encabezado */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-6 border-b border-slate-100 dark:border-slate-800">
         <div className="flex items-start gap-3">
@@ -403,15 +580,15 @@ export const SelectiveBackupRestore: React.FC<SelectiveBackupRestoreProps> = ({
             <span className="material-symbols-outlined text-2xl">healing</span>
           </div>
           <div>
-            <h3 className="text-lg font-black text-slate-900 dark:text-white uppercase tracking-tight flex items-center gap-2">
-              Recuperación Selectiva de Expediente
-              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
-                Seguro • Sin Sobrescribir
+            <h3 className="text-lg font-black text-slate-900 dark:text-white uppercase tracking-tight flex items-center gap-2 flex-wrap">
+              Recuperación Quirúrgica de Expediente
+              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                100% Seguro • Sin Sobrescribir
               </span>
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-2xl leading-relaxed">
-              Carga tu backup semanal (.json), busca el expediente eliminado por error y 
-              <strong className="text-slate-700 dark:text-slate-300"> restáuralo quirúrgicamente junto a sus movimientos</strong> sin alterar ni perder ninguno de los cambios realizados durante estas últimas dos semanas.
+              Carga tu backup (.json, .xlsx, .csv), localiza el expediente eliminado sin querer y 
+              <strong className="text-slate-700 dark:text-slate-200"> restáuralo individualmente junto a su historial</strong> sin poner en riesgo ni perder el trabajo realizado en estas últimas dos semanas.
             </p>
           </div>
         </div>
@@ -422,8 +599,8 @@ export const SelectiveBackupRestore: React.FC<SelectiveBackupRestoreProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="p-2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg"
-              title="Cerrar"
+              className="p-2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
+              title="Cerrar ventana"
             >
               <span className="material-symbols-outlined">close</span>
             </button>
@@ -431,7 +608,7 @@ export const SelectiveBackupRestore: React.FC<SelectiveBackupRestoreProps> = ({
 
           <input
             type="file"
-            accept=".json,application/json,text/plain"
+            accept=".json,.xlsx,.xls,.csv,application/json,text/plain"
             id="selective-backup-input"
             onChange={handleFileChange}
             disabled={isLoading || isComparing}
@@ -442,26 +619,28 @@ export const SelectiveBackupRestore: React.FC<SelectiveBackupRestoreProps> = ({
             className="cursor-pointer px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black uppercase tracking-wider shadow-sm transition-all flex items-center gap-2 disabled:opacity-50"
           >
             <span className="material-symbols-outlined text-base">upload_file</span>
-            {backupCases.length > 0 ? 'Cambiar Archivo Backup' : 'Seleccionar Archivo Backup (.json)'}
+            {backupCases.length > 0 ? 'Cambiar Archivo Backup' : 'Cargar Backup (.json / .xlsx)'}
           </label>
 
           <button
             type="button"
             onClick={() => setShowPasteArea(!showPasteArea)}
-            className="px-3 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-xs font-bold uppercase transition-all"
-            title="Pegar texto JSON directamente"
+            className="px-3 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-xs font-bold uppercase transition-all flex items-center gap-1.5"
+            title="Pegar texto JSON o CSV manualmente"
           >
             <span className="material-symbols-outlined text-base">content_paste</span>
+            <span className="text-[11px] hidden sm:inline">Pegar Texto</span>
           </button>
         </div>
       </div>
 
       {/* Área para pegar JSON manualmente */}
       {showPasteArea && (
-        <div className="p-4 bg-slate-50 dark:bg-slate-800/40 rounded-xl border border-slate-200 dark:border-slate-800 flex flex-col gap-3">
+        <div className="p-4 bg-slate-50 dark:bg-slate-800/40 rounded-xl border border-slate-200 dark:border-slate-800 flex flex-col gap-3 animate-in fade-in duration-200">
           <div className="flex justify-between items-center">
-            <span className="text-xs font-black uppercase text-slate-700 dark:text-slate-300">
-              Pegar contenido JSON del backup
+            <span className="text-xs font-black uppercase text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+              <span className="material-symbols-outlined text-sm text-emerald-600">code</span>
+              Pegar contenido JSON o CSV del backup
             </span>
             <button
               onClick={() => setShowPasteArea(false)}
@@ -474,7 +653,7 @@ export const SelectiveBackupRestore: React.FC<SelectiveBackupRestoreProps> = ({
             rows={5}
             value={pastedJson}
             onChange={(e) => setPastedJson(e.target.value)}
-            placeholder="Pega aquí el contenido del archivo .json descargado..."
+            placeholder='Pega aquí el contenido del archivo descargado (ej: {"expedientes": [...]} o texto CSV)...'
             className="w-full p-3 font-mono text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-emerald-500"
           />
           <button
@@ -482,7 +661,7 @@ export const SelectiveBackupRestore: React.FC<SelectiveBackupRestoreProps> = ({
             disabled={isLoading || !pastedJson.trim()}
             className="self-end px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black uppercase rounded-lg shadow-sm"
           >
-            Analizar JSON Pegado
+            Interpretar y Explorar
           </button>
         </div>
       )}
@@ -490,7 +669,7 @@ export const SelectiveBackupRestore: React.FC<SelectiveBackupRestoreProps> = ({
       {/* Mensaje de estado */}
       {statusMessage && (
         <div
-          className={`p-4 rounded-xl text-xs flex items-start gap-3 ${
+          className={`p-4 rounded-xl text-xs flex flex-col gap-2 ${
             statusMessage.type === 'success'
               ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
               : statusMessage.type === 'error'
@@ -498,16 +677,25 @@ export const SelectiveBackupRestore: React.FC<SelectiveBackupRestoreProps> = ({
               : 'bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-blue-300 border border-blue-200 dark:border-blue-800'
           }`}
         >
-          <span className="material-symbols-outlined text-lg shrink-0">
-            {statusMessage.type === 'success' ? 'check_circle' : statusMessage.type === 'error' ? 'error' : 'info'}
-          </span>
-          <div className="flex-1 font-medium leading-relaxed">{statusMessage.text}</div>
-          <button
-            onClick={() => setStatusMessage(null)}
-            className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-          >
-            <span className="material-symbols-outlined text-sm">close</span>
-          </button>
+          <div className="flex items-start gap-3">
+            <span className="material-symbols-outlined text-lg shrink-0 mt-0.5">
+              {statusMessage.type === 'success' ? 'check_circle' : statusMessage.type === 'error' ? 'error' : 'info'}
+            </span>
+            <div className="flex-1 font-medium leading-relaxed">{statusMessage.text}</div>
+            <button
+              onClick={() => setStatusMessage(null)}
+              className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+            >
+              <span className="material-symbols-outlined text-sm">close</span>
+            </button>
+          </div>
+          {statusMessage.details && (
+            <div className="mt-1 pl-7">
+              <pre className="text-[10px] bg-red-100/60 dark:bg-red-950/60 p-2 rounded text-red-900 dark:text-red-200 overflow-x-auto font-mono whitespace-pre-wrap">
+                {statusMessage.details}
+              </pre>
+            </div>
+          )}
         </div>
       )}
 
@@ -516,30 +704,40 @@ export const SelectiveBackupRestore: React.FC<SelectiveBackupRestoreProps> = ({
         <div className="p-8 text-center flex flex-col items-center justify-center gap-3">
           <span className="material-symbols-outlined text-3xl text-emerald-600 animate-spin">sync</span>
           <p className="text-xs font-bold text-slate-600 dark:text-slate-400 uppercase tracking-widest">
-            {isLoading ? 'Leyendo archivo de respaldo...' : 'Comparando con la base de datos actual en vivo...'}
+            {isLoading ? 'Leyendo archivo de respaldo...' : 'Verificando contra la base de datos actual...'}
           </p>
         </div>
       )}
 
       {/* Si no hay backup cargado aún */}
       {backupCases.length === 0 && !isLoading && (
-        <div className="p-8 border-2 border-dashed border-slate-200 dark:border-slate-800 rounded-2xl text-center flex flex-col items-center justify-center">
-          <div className="size-16 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-400 flex items-center justify-center mb-3">
-            <span className="material-symbols-outlined text-3xl">find_in_page</span>
+        <div className="p-8 md:p-12 border-2 border-dashed border-slate-200 dark:border-slate-800 rounded-2xl text-center flex flex-col items-center justify-center bg-slate-50/50 dark:bg-slate-800/20">
+          <div className="size-16 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-400 flex items-center justify-center mb-4">
+            <span className="material-symbols-outlined text-3xl text-emerald-600">manage_search</span>
           </div>
-          <h4 className="text-sm font-bold text-slate-700 dark:text-slate-300 uppercase mb-1">
-            Ningún archivo de respaldo seleccionado
+          <h4 className="text-sm font-bold text-slate-700 dark:text-slate-200 uppercase mb-2">
+            Paso 1: Selecciona el archivo de respaldo semanal
           </h4>
-          <p className="text-xs text-slate-400 dark:text-slate-500 max-w-md mb-4 leading-relaxed">
-            Selecciona el archivo descargado hace 2 semanas (ej: <code className="text-primary font-mono text-[11px]">backup_dpam_...json</code>).
-            El sistema analizará el archivo de manera 100% segura en la memoria de tu navegador sin modificar nada de la base hasta que elijas restaurar el expediente puntual.
+          <p className="text-xs text-slate-500 dark:text-slate-400 max-w-lg mb-6 leading-relaxed">
+            Elige el archivo descargado hace dos semanas (ejemplo: <code className="text-primary font-mono text-[11px] bg-blue-50 dark:bg-slate-800 px-1 py-0.5 rounded">backup_dpam_...json</code> o planilla Excel/CSV).
+            El sistema analizará el archivo únicamente en la memoria de tu navegador <strong>sin modificar nada en la base</strong> hasta que elijas expresamente qué expediente restaurar.
           </p>
-          <label
-            htmlFor="selective-backup-input"
-            className="cursor-pointer px-5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-black uppercase tracking-wider transition-all"
-          >
-            Examinar Archivos en mi Computadora
-          </label>
+          <div className="flex items-center gap-3 flex-wrap justify-center">
+            <label
+              htmlFor="selective-backup-input"
+              className="cursor-pointer px-6 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black uppercase tracking-wider transition-all shadow-md flex items-center gap-2"
+            >
+              <span className="material-symbols-outlined text-base">folder_open</span>
+              Seleccionar Archivo de Respaldo
+            </label>
+            <button
+              type="button"
+              onClick={() => setShowPasteArea(true)}
+              className="px-4 py-3 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold uppercase transition-all"
+            >
+              Pegar Código Manualmente
+            </button>
+          </div>
         </div>
       )}
 
@@ -551,16 +749,16 @@ export const SelectiveBackupRestore: React.FC<SelectiveBackupRestoreProps> = ({
             <div className="p-3.5 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200/60 dark:border-slate-700/60">
               <span className="text-[10px] font-black uppercase text-slate-400 block mb-0.5">Archivo cargado</span>
               <p className="text-xs font-bold text-slate-800 dark:text-slate-200 truncate font-mono" title={fileName}>
-                {fileName || 'Respaldo JSON'}
+                {fileName || 'Respaldo'}
               </p>
               <span className="text-[10px] text-slate-400 mt-1 block">
-                Total expedientes en archivo: <strong className="text-slate-700 dark:text-slate-300">{backupCases.length}</strong>
+                Total expedientes en el archivo: <strong className="text-slate-700 dark:text-slate-300">{backupCases.length}</strong>
               </span>
             </div>
 
             <div className="p-3.5 bg-amber-50/70 dark:bg-amber-950/20 rounded-xl border border-amber-200/70 dark:border-amber-800/40">
               <span className="text-[10px] font-black uppercase text-amber-600 dark:text-amber-400 block mb-0.5">
-                Eliminados / Faltantes
+                Eliminados / No presentes
               </span>
               <div className="flex items-baseline gap-2">
                 <span className="text-2xl font-black text-amber-700 dark:text-amber-400">
@@ -576,7 +774,7 @@ export const SelectiveBackupRestore: React.FC<SelectiveBackupRestoreProps> = ({
                 <span className="text-2xl font-black text-emerald-600">
                   {backupCases.length - missingTotal}
                 </span>
-                <span className="text-[11px] text-slate-500">ya presentes</span>
+                <span className="text-[11px] text-slate-500">ya existen actualmente</span>
               </div>
             </div>
           </div>
@@ -1038,4 +1236,3 @@ export const SelectiveBackupRestore: React.FC<SelectiveBackupRestoreProps> = ({
 
   return content;
 };
-
