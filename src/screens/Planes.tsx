@@ -21,6 +21,7 @@ import {
 } from 'firebase/firestore';
 import { PlanEmergencia, AnexoTipo, User, Case, Inspeccion, TimelineEvent, ANEXOS, EmpresaControlDerrame, PuntoPlan } from '../types';
 import { extractPlanesFromPDF } from '../services/geminiService';
+import { ExpedientesKpiCards } from '../components/ExpedientesKpiCards';
 
 // Fix for default marker icon in Leaflet
 delete (L.Icon.Default.prototype as any)._getIconUrl;
@@ -1409,6 +1410,9 @@ export const Planes: React.FC = () => {
                 </div>
               </div>
             </div>
+
+            {/* TARJETAS DE RESUMEN CON INDICADORES CLAVE (KPIS) DE EXPEDIENTES */}
+            <ExpedientesKpiCards cases={cases} activeAnexo={activeTab} />
 
             {/* TABS NAVEGACIÓN */}
             <div className="flex border-b border-slate-200 dark:border-slate-800 mb-6 overflow-x-auto no-scrollbar gap-1">

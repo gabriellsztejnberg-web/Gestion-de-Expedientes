@@ -5,6 +5,8 @@ import { db } from '../firebase';
 import { collection, query, getDocs, orderBy } from 'firebase/firestore';
 import { TimelineEvent, Case, Mail, MOI, ANEXOS } from '../types';
 import { summarizeReportRow } from '../services/geminiService'; // Importamos servicio IA
+import { DirectorReportModal } from '../components/DirectorReportModal';
+import { MonthlyWorkReportModal } from '../components/MonthlyWorkReportModal';
 
 export const Reports: React.FC = () => {
   // Ajuste para inicializar siempre con la fecha local correcta del día
@@ -15,10 +17,13 @@ export const Reports: React.FC = () => {
   });
 
   const [events, setEvents] = useState<TimelineEvent[]>([]);
+  const [allEvents, setAllEvents] = useState<TimelineEvent[]>([]);
   const [mails, setMails] = useState<Mail[]>([]);
   const [mois, setMois] = useState<MOI[]>([]);
   const [cases, setCases] = useState<Case[]>([]);
   const [loading, setLoading] = useState(false);
+  const [isDirectorReportOpen, setIsDirectorReportOpen] = useState(false);
+  const [isMonthlyWorkOpen, setIsMonthlyWorkOpen] = useState(false);
   
   // Estado para los resúmenes de IA { expedienteId: resumen_generado }
   const [aiSummaries, setAiSummaries] = useState<Record<string, string>>({});
@@ -30,9 +35,10 @@ export const Reports: React.FC = () => {
     try {
       const qEvents = query(collection(db, 'movimientos'), orderBy('fecha', 'asc'));
       const snapshotEvents = await getDocs(qEvents);
-      const allEvents = snapshotEvents.docs.map(d => ({ id: d.id, ...d.data() } as TimelineEvent));
+      const fetchedEvents = snapshotEvents.docs.map(d => ({ id: d.id, ...d.data() } as TimelineEvent));
+      setAllEvents(fetchedEvents);
       
-      const dayEvents = allEvents.filter(e => {
+      const dayEvents = fetchedEvents.filter(e => {
         // Corrección de zona horaria para comparación de fechas
         const eventDateObj = new Date(e.fecha);
         // Ajustamos la fecha del evento a local string YYYY-MM-DD para comparar con el input
@@ -263,6 +269,28 @@ export const Reports: React.FC = () => {
                     {isAiProcessing ? 'sync' : 'auto_awesome'}
                 </span>
                 {isAiProcessing ? 'Procesando...' : 'Mejorar con IA'}
+            </button>
+
+            {/* BOTÓN PLANILLA DIRECCIÓN (EXPEDIENTES EN OFICINA) */}
+            <button
+              onClick={() => setIsDirectorReportOpen(true)}
+              disabled={loading}
+              className="bg-[#1B365D] text-white px-4 py-2.5 rounded-lg flex items-center gap-2 hover:bg-[#142947] shadow-lg transition-all active:scale-95 text-xs font-black uppercase disabled:opacity-50"
+              title="Exportar total de expedientes activos en oficina (buzón grupal + usuarios) en Excel o PDF"
+            >
+              <span className="material-symbols-outlined text-[18px]">inventory_2</span>
+              Planilla Dirección
+            </button>
+
+            {/* BOTÓN TRABAJOS DEL ÚLTIMO MES */}
+            <button
+              onClick={() => setIsMonthlyWorkOpen(true)}
+              disabled={loading}
+              className="bg-teal-700 text-white px-4 py-2.5 rounded-lg flex items-center gap-2 hover:bg-teal-800 shadow-lg transition-all active:scale-95 text-xs font-black uppercase disabled:opacity-50"
+              title="Exportar trabajos del último mes (empresa, expediente, estado, ordenanza y trámite) en Excel o PDF"
+            >
+              <span className="material-symbols-outlined text-[18px]">calendar_month</span>
+              Trabajos Último Mes
             </button>
 
             <button onClick={() => window.print()} className="bg-slate-900 text-white px-5 py-2.5 rounded-lg flex items-center gap-2 hover:bg-slate-800 shadow-lg transition-all active:scale-95 text-xs font-black uppercase">
@@ -521,6 +549,24 @@ export const Reports: React.FC = () => {
             </div>
           </div>
         </div>
+
+        {/* MODAL PLANILLA DIRECCIÓN (EXPEDIENTES EN OFICINA) */}
+        <DirectorReportModal
+          isOpen={isDirectorReportOpen}
+          onClose={() => setIsDirectorReportOpen(false)}
+          allEvents={allEvents}
+          cases={cases}
+          defaultReferenceDate={selectedDate}
+        />
+
+        {/* MODAL TRABAJOS DEL ÚLTIMO MES */}
+        <MonthlyWorkReportModal
+          isOpen={isMonthlyWorkOpen}
+          onClose={() => setIsMonthlyWorkOpen(false)}
+          allEvents={allEvents}
+          cases={cases}
+          defaultReferenceDate={selectedDate}
+        />
 
       </div>
     </div>

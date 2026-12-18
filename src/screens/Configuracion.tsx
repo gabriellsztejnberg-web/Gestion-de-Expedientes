@@ -1,10 +1,9 @@
-
 import React, { useState } from 'react';
 import { Sidebar } from '../components/Sidebar';
-import { db } from '../firebase';
-import { collection, getDocs, writeBatch, doc, deleteDoc } from 'firebase/firestore';
-import { Navigate } from 'react-router-dom';
-import { SelectiveBackupRestore } from '../components/SelectiveBackupRestore';
+import { db, auth } from '../firebase';
+import { collection, getDocs, writeBatch, doc } from 'firebase/firestore';
+import { signInAnonymously } from 'firebase/auth';
+import { SelectiveBackupRestore, sanitizeForFirestore, sanitizeDocId } from '../components/SelectiveBackupRestore';
 
 const COLLECTIONS = [
   'expedientes',
@@ -24,10 +23,45 @@ export const Configuracion: React.FC = () => {
   const [isExporting, setIsExporting] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
   const [importProgress, setImportProgress] = useState('');
+  const [showConfirmExport, setShowConfirmExport] = useState(false);
+  const [showConfirmTotalImport, setShowConfirmTotalImport] = useState(false);
+  const [selectedImportFile, setSelectedImportFile] = useState<File | null>(null);
+  const [toastMessage, setToastMessage] = useState<{ type: 'success' | 'error' | 'info'; title: string; desc: string } | null>(null);
 
-  const handleExport = async () => {
-    if (!confirm("¿Desea descargar un respaldo completo de la base de datos?")) return;
+  const [counts, setCounts] = useState<Record<string, number>>({});
+  const [isChecking, setIsChecking] = useState(false);
+
+  const ensureAuth = async () => {
+    try {
+      if (!auth.currentUser) {
+        await signInAnonymously(auth);
+      }
+    } catch (e) {
+      // Continuar incluso si no está habilitado
+    }
+  };
+
+  const checkCounts = async () => {
+    setIsChecking(true);
+    await ensureAuth();
+    const newCounts: Record<string, number> = {};
+    for (const col of COLLECTIONS) {
+      try {
+        const snap = await getDocs(collection(db, col));
+        newCounts[col] = snap.size;
+      } catch (e) {
+        newCounts[col] = -1;
+      }
+    }
+    setCounts(newCounts);
+    setIsChecking(false);
+  };
+
+  const executeExport = async () => {
+    setShowConfirmExport(false);
     setIsExporting(true);
+    await ensureAuth();
+
     try {
       const backupData: Record<string, any[]> = {};
 
@@ -46,244 +80,356 @@ export const Configuracion: React.FC = () => {
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
       
-      alert("Respaldo descargado con éxito.");
-    } catch (error) {
+      setToastMessage({
+        type: 'success',
+        title: 'Respaldo Generado',
+        desc: 'El archivo de respaldo fue descargado exitosamente en tu equipo.'
+      });
+    } catch (error: any) {
       console.error(error);
-      alert("Error al generar el respaldo.");
+      setToastMessage({
+        type: 'error',
+        title: 'Error de Exportación',
+        desc: error?.message || 'No se pudo generar el archivo de respaldo.'
+      });
     } finally {
       setIsExporting(false);
     }
   };
 
-  const [counts, setCounts] = useState<Record<string, number>>({});
-  const [isChecking, setIsChecking] = useState(false);
-
-  const checkCounts = async () => {
-    setIsChecking(true);
-    const newCounts: Record<string, number> = {};
-    for (const col of COLLECTIONS) {
-      try {
-        const snap = await getDocs(collection(db, col));
-        newCounts[col] = snap.size;
-      } catch (e) {
-        newCounts[col] = -1;
-      }
-    }
-    setCounts(newCounts);
-    setIsChecking(false);
-  };
-
-  const handleImport = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImportFileSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-
-    if (!confirm("¡ADVERTENCIA CRÍTICA!\n\nEsta acción reemplazará o combinará los datos actuales con los del archivo. Se recomienda tener un backup previo.\n\n¿Desea continuar?")) {
-      e.target.value = '';
-      return;
-    }
-
-    setIsImporting(true);
-    setImportProgress('Leyendo archivo...');
-
-    try {
-      const reader = new FileReader();
-      reader.onload = async (event) => {
-        try {
-          const data = JSON.parse(event.target?.result as string);
-          
-          for (const colName of COLLECTIONS) {
-            if (data[colName] && Array.isArray(data[colName])) {
-              setImportProgress(`Restaurando colección: ${colName.toUpperCase()}...`);
-              
-              // Usamos batches para eficiencia (límite de 500 por batch en Firestore)
-              const items = data[colName];
-              let batch = writeBatch(db);
-              let count = 0;
-
-              for (const item of items) {
-                const { id, ...rest } = item;
-                const docRef = doc(db, colName, id);
-                batch.set(docRef, rest);
-                count++;
-
-                if (count === 400) {
-                  await batch.commit();
-                  batch = writeBatch(db);
-                  count = 0;
-                }
-              }
-              if (count > 0) await batch.commit();
-            }
-          }
-
-          alert("Restauración completada con éxito. Se recomienda recargar la aplicación.");
-          window.location.reload();
-        } catch (err) {
-          console.error(err);
-          alert("Error al procesar el archivo JSON.");
-        } finally {
-          setIsImporting(false);
-          setImportProgress('');
-        }
-      };
-      reader.readAsText(file);
-    } catch (error) {
-      console.error(error);
-      alert("Error al leer el archivo.");
-      setIsImporting(false);
-    }
+    setSelectedImportFile(file);
+    setShowConfirmTotalImport(true);
+    e.target.value = '';
   };
 
-  const currentUser = JSON.parse(localStorage.getItem('currentUser') || '{"id":"temp","name":"Usuario"}');
-  const role = (currentUser.role || '').toLowerCase();
-  const isSuperior = role === 'superior';
+  const executeTotalImport = async () => {
+    if (!selectedImportFile) return;
+    setShowConfirmTotalImport(false);
+    setIsImporting(true);
+    setImportProgress('Leyendo archivo de respaldo...');
+    await ensureAuth();
 
-  if (isSuperior) {
-    return <Navigate to="/dashboard" replace />;
-  }
+    try {
+      const text = await selectedImportFile.text();
+      const cleanText = text.replace(/^\uFEFF/, '').trim();
+      const data = JSON.parse(cleanText);
+      
+      let collectionsRestored = 0;
+      let totalRecordsRestored = 0;
+
+      for (const colName of COLLECTIONS) {
+        const rawItems = data[colName];
+        if (rawItems && (Array.isArray(rawItems) || typeof rawItems === 'object')) {
+          setImportProgress(`Restaurando colección: ${colName.toUpperCase()}...`);
+          
+          const items: any[] = Array.isArray(rawItems) 
+            ? rawItems 
+            : Object.entries(rawItems).map(([id, val]: [string, any]) => ({ id: val?.id || id, ...(typeof val === 'object' ? val : {}) }));
+
+          let batch = writeBatch(db);
+          let count = 0;
+
+          for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            const rawId = item?.id ?? item?._id ?? item?.uid;
+            const targetId = sanitizeDocId(rawId, `${colName}_${Date.now()}_${i}`);
+            const { id: _, ...rest } = item;
+            const cleanData = sanitizeForFirestore(rest);
+
+            const docRef = doc(db, colName, targetId);
+            batch.set(docRef, cleanData);
+            count++;
+            totalRecordsRestored++;
+
+            if (count === 400) {
+              await batch.commit();
+              batch = writeBatch(db);
+              count = 0;
+            }
+          }
+          if (count > 0) {
+            await batch.commit();
+          }
+          collectionsRestored++;
+        }
+      }
+
+      setToastMessage({
+        type: 'success',
+        title: 'Restauración Total Completada',
+        desc: `Se restauraron ${totalRecordsRestored} registros a través de ${collectionsRestored} colecciones.`
+      });
+      await checkCounts();
+    } catch (err: any) {
+      console.error(err);
+      setToastMessage({
+        type: 'error',
+        title: 'Fallo al Restaurar Base Completa',
+        desc: `Error: ${err.message || 'El archivo no contiene un formato de respaldo válido.'}`
+      });
+    } finally {
+      setIsImporting(false);
+      setImportProgress('');
+      setSelectedImportFile(null);
+    }
+  };
 
   return (
     <div className="flex h-screen w-full bg-background-light dark:bg-background-dark overflow-hidden">
       <Sidebar activePage="configuracion" />
       <div className="flex-1 flex flex-col h-full overflow-hidden">
         <main className="flex-1 p-6 md:p-10 overflow-y-auto">
-          <div className="max-w-4xl mx-auto">
-            <div className="mb-10">
-              <h1 className="text-slate-900 dark:text-white text-3xl font-black uppercase tracking-tight">Configuración del Sistema</h1>
-              <p className="text-slate-500 dark:text-slate-400 font-bold text-sm uppercase tracking-widest italic">Mantenimiento y Respaldo de Datos</p>
+          <div className="max-w-5xl mx-auto flex flex-col gap-8">
+            
+            {/* Encabezado */}
+            <div>
+              <h1 className="text-slate-900 dark:text-white text-3xl font-black uppercase tracking-tight flex items-center gap-2">
+                <span className="material-symbols-outlined text-3xl text-primary">settings_backup_restore</span>
+                Mantenimiento y Respaldo de Datos
+              </h1>
+              <p className="text-slate-500 dark:text-slate-400 font-bold text-xs uppercase tracking-widest mt-1">
+                Herramientas seguras de respaldo, restauración selectiva y auditoría
+              </p>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
-              
-              {/* Card Auditoría de Datos */}
-              <div className="bg-white dark:bg-slate-900 p-8 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm col-span-1 md:col-span-2">
-                <div className="flex justify-between items-center mb-6">
-                   <h3 className="text-xl font-black text-slate-900 dark:text-white uppercase">Estado de la Base de Datos</h3>
-                   <button 
-                     onClick={checkCounts}
-                     disabled={isChecking}
-                     className="px-4 py-2 bg-slate-100 dark:bg-slate-800 rounded-lg text-[10px] font-black uppercase hover:bg-slate-200 transition-all flex items-center gap-2"
-                   >
-                     <span className={`material-symbols-outlined text-sm ${isChecking ? 'animate-spin' : ''}`}>sync</span>
-                     Verificar Cantidades
-                   </button>
+            {/* Toast Notifications in-app (evita alerts) */}
+            {toastMessage && (
+              <div
+                className={`p-4 rounded-2xl text-xs flex items-start gap-3 border shadow-sm animate-in fade-in duration-200 ${
+                  toastMessage.type === 'success'
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                    : toastMessage.type === 'error'
+                    ? 'bg-red-50 dark:bg-red-950/40 text-red-800 dark:text-red-300 border-red-200 dark:border-red-800'
+                    : 'bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-blue-300 border-blue-200 dark:border-blue-800'
+                }`}
+              >
+                <span className="material-symbols-outlined text-xl shrink-0">
+                  {toastMessage.type === 'success' ? 'check_circle' : toastMessage.type === 'error' ? 'error' : 'info'}
+                </span>
+                <div className="flex-1">
+                  <h5 className="font-black uppercase">{toastMessage.title}</h5>
+                  <p className="mt-0.5 leading-relaxed">{toastMessage.desc}</p>
                 </div>
-                <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 gap-4">
-                  {Object.entries(counts).map(([col, count]) => {
-                    const n = count as number;
-                    return (
-                      <div key={col} className="p-3 bg-slate-50 dark:bg-slate-800/50 rounded-xl border border-slate-100 dark:border-slate-700">
-                        <p className="text-[9px] font-black uppercase text-slate-400 mb-1 truncate">{col}</p>
-                        <p className={`text-xl font-black ${n > 0 ? 'text-primary' : n === 0 ? 'text-slate-300' : 'text-red-500'}`}>
-                          {n === -1 ? 'Err' : n}
-                        </p>
-                      </div>
-                    );
-                  })}
+                <button
+                  type="button"
+                  onClick={() => setToastMessage(null)}
+                  className="text-slate-400 hover:text-slate-600"
+                >
+                  <span className="material-symbols-outlined text-sm">close</span>
+                </button>
+              </div>
+            )}
+
+            {/* SECCIÓN 1: HERRAMIENTA DESTACADA - RECUPERACIÓN SELECTIVA */}
+            <div>
+              <SelectiveBackupRestore />
+            </div>
+
+            {/* SECCIÓN 2: AUDITORÍA Y ESTADO ACTUAL */}
+            <div className="bg-white dark:bg-slate-900 p-6 md:p-8 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm">
+              <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 mb-6">
+                <div>
+                  <h3 className="text-base font-black text-slate-900 dark:text-white uppercase">
+                    Estado en Vivo de la Base de Datos
+                  </h3>
+                  <p className="text-xs text-slate-400">Recuento actual de documentos por colección</p>
                 </div>
-                {(counts['control_derrames'] || 0) > 0 && (counts['empresas_derrames'] === 0) && (
-                  <div className="mt-6 p-4 bg-amber-50 border border-amber-200 rounded-xl flex items-center gap-4 text-amber-800">
-                    <span className="material-symbols-outlined text-3xl">warning</span>
-                    <div>
-                      <p className="text-xs font-black uppercase">Atención: Desfase de Colección</p>
-                      <p className="text-[10px] font-medium">Se detectaron datos en 'control_derrames' pero no en 'empresas_derrames'. Es posible que debas migrar los datos.</p>
-                    </div>
-                  </div>
-                )}
+                <button 
+                  onClick={checkCounts}
+                  disabled={isChecking}
+                  className="px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 rounded-xl text-xs font-bold uppercase transition-all flex items-center gap-2"
+                >
+                  <span className={`material-symbols-outlined text-base ${isChecking ? 'animate-spin text-primary' : ''}`}>
+                    sync
+                  </span>
+                  {isChecking ? 'Verificando...' : 'Actualizar Cantidades'}
+                </button>
               </div>
 
-              {/* Card Exportar */}
-              <div className="bg-white dark:bg-slate-900 p-8 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col items-center text-center">
-                <div className="size-16 bg-blue-100 dark:bg-blue-900/30 text-blue-600 rounded-full flex items-center justify-center mb-6">
-                  <span className="material-symbols-outlined text-4xl">download</span>
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
+                {COLLECTIONS.map(col => {
+                  const n = counts[col];
+                  return (
+                    <div key={col} className="p-3 bg-slate-50 dark:bg-slate-800/50 rounded-xl border border-slate-100 dark:border-slate-800">
+                      <p className="text-[10px] font-bold uppercase text-slate-400 truncate mb-1" title={col}>
+                        {col}
+                      </p>
+                      <p className={`text-xl font-black ${n === undefined ? 'text-slate-300' : n > 0 ? 'text-primary' : n === 0 ? 'text-slate-400' : 'text-red-500'}`}>
+                        {n === undefined ? '—' : n === -1 ? 'Err' : n}
+                      </p>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* SECCIÓN 3: EXPORTACIÓN Y RESTAURACIÓN COMPLETA */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+              
+              {/* Card Exportar Respaldo Semanal */}
+              <div className="bg-white dark:bg-slate-900 p-6 md:p-8 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col justify-between">
+                <div>
+                  <div className="size-12 bg-blue-100 dark:bg-blue-900/30 text-blue-600 rounded-xl flex items-center justify-center mb-4">
+                    <span className="material-symbols-outlined text-2xl">cloud_download</span>
+                  </div>
+                  <h3 className="text-base font-black text-slate-900 dark:text-white uppercase mb-1">
+                    Descargar Respaldo Completo (.json)
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mb-6 leading-relaxed">
+                    Exporta toda la base de datos (expedientes, movimientos, empresas, planes, auditores, inspecciones).
+                    Se recomienda realizar esta descarga todos los viernes.
+                  </p>
                 </div>
-                <h3 className="text-xl font-black text-slate-900 dark:text-white uppercase mb-2">Exportar Respaldo</h3>
-                <p className="text-sm text-slate-500 dark:text-slate-400 mb-8 leading-relaxed">
-                  Descarga un archivo JSON con toda la información del sistema: expedientes, movimientos, personal, inspecciones y más.
-                </p>
+
                 <button 
-                  onClick={handleExport}
+                  onClick={() => setShowConfirmExport(true)}
                   disabled={isExporting}
-                  className="w-full py-4 bg-primary text-white text-xs font-black uppercase rounded-xl shadow-lg hover:bg-blue-600 transition-all flex items-center justify-center gap-2 disabled:opacity-50"
+                  className="w-full py-3.5 bg-primary text-white text-xs font-black uppercase tracking-wider rounded-xl shadow-md hover:bg-blue-600 transition-all flex items-center justify-center gap-2 disabled:opacity-50"
                 >
                   {isExporting ? (
                     <>
-                      <span className="material-symbols-outlined animate-spin">sync</span>
-                      Generando...
+                      <span className="material-symbols-outlined animate-spin text-base">sync</span>
+                      Generando archivo...
                     </>
                   ) : (
                     <>
-                      <span className="material-symbols-outlined">cloud_download</span>
-                      Descargar Backup
+                      <span className="material-symbols-outlined text-base">download</span>
+                      Descargar Backup Ahora
                     </>
                   )}
                 </button>
               </div>
 
-              {/* Card Importar Completo */}
-              <div className="bg-white dark:bg-slate-900 p-8 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col items-center text-center">
-                <div className="size-16 bg-orange-100 dark:bg-orange-900/30 text-orange-600 rounded-full flex items-center justify-center mb-6">
-                  <span className="material-symbols-outlined text-4xl">upload</span>
+              {/* Card Importar Completo (con advertencia clara) */}
+              <div className="bg-white dark:bg-slate-900 p-6 md:p-8 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col justify-between">
+                <div>
+                  <div className="size-12 bg-amber-100 dark:bg-amber-900/30 text-amber-600 rounded-xl flex items-center justify-center mb-4">
+                    <span className="material-symbols-outlined text-2xl">warning</span>
+                  </div>
+                  <h3 className="text-base font-black text-slate-900 dark:text-white uppercase mb-1">
+                    Restauración Total de Toda la Base
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mb-3 leading-relaxed">
+                    Restaura todas las colecciones desde un archivo de respaldo.
+                  </p>
+                  <div className="p-3 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 rounded-xl text-[11px] text-amber-800 dark:text-amber-300 mb-6">
+                    <strong>¡Atención!</strong> Si solo perdiste un expediente de hace 2 semanas, <strong>NO uses esta opción</strong> porque sobrescribirás los datos de las últimas dos semanas. Usa la <em>Recuperación Selectiva</em> de arriba.
+                  </div>
                 </div>
-                <h3 className="text-xl font-black text-slate-900 dark:text-white uppercase mb-2">Restauración Total</h3>
-                <p className="text-sm text-slate-500 dark:text-slate-400 mb-8 leading-relaxed">
-                  Sube un archivo de respaldo para restaurar <strong>toda la base de datos completa</strong>.
-                  <span className="text-red-500 font-bold block mt-2 text-xs">
-                    ¡Atención! Sobrescribe registros con los del archivo. Si solo perdiste un expediente, usa la herramienta de Recuperación Selectiva de abajo.
-                  </span>
-                </p>
-                
-                <div className="w-full relative">
+
+                <div>
                   <input 
                     type="file" 
                     accept=".json" 
-                    onChange={handleImport}
+                    onChange={handleImportFileSelected}
                     disabled={isImporting}
                     className="hidden" 
-                    id="import-input"
+                    id="total-import-input"
                   />
                   <label 
-                    htmlFor="import-input"
-                    className={`w-full py-4 border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-xl flex items-center justify-center gap-2 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800 transition-all ${isImporting ? 'opacity-50 cursor-not-allowed' : ''}`}
+                    htmlFor="total-import-input"
+                    className={`w-full py-3.5 border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-xl flex items-center justify-center gap-2 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800 transition-all ${isImporting ? 'opacity-50 cursor-not-allowed' : ''}`}
                   >
-                    <span className="material-symbols-outlined text-slate-400">file_upload</span>
-                    <span className="text-xs font-black uppercase text-slate-500">
-                      {isImporting ? 'Procesando...' : 'Restaurar Base Completa'}
+                    <span className="material-symbols-outlined text-slate-400 text-base">upload_file</span>
+                    <span className="text-xs font-black uppercase text-slate-600 dark:text-slate-300">
+                      {isImporting ? 'Restaurando...' : 'Seleccionar Archivo para Restauración Total'}
                     </span>
                   </label>
-                </div>
 
-                {isImporting && (
-                  <div className="mt-4 w-full">
-                    <p className="text-[10px] font-black uppercase text-orange-600 animate-pulse">{importProgress}</p>
-                  </div>
-                )}
+                  {isImporting && (
+                    <div className="mt-3 text-center">
+                      <p className="text-[11px] font-bold text-amber-600 animate-pulse">{importProgress}</p>
+                    </div>
+                  )}
+                </div>
               </div>
 
-            </div>
-
-            {/* HERRAMIENTA DE RECUPERACIÓN QUIRÚRGICA DE EXPEDIENTE INDIVIDUAL */}
-            <div className="mt-8">
-              <SelectiveBackupRestore />
-            </div>
-
-            <div className="mt-12 p-6 bg-slate-50 dark:bg-slate-800/30 rounded-2xl border border-slate-200 dark:border-slate-800">
-               <div className="flex items-start gap-4">
-                  <span className="material-symbols-outlined text-slate-400">info</span>
-                  <div>
-                    <h4 className="text-xs font-black uppercase text-slate-700 dark:text-slate-300 mb-1">Información de Seguridad</h4>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                      Los archivos de respaldo contienen información sensible del personal y expedientes. 
-                      Guárdelos en un lugar seguro y no los comparta con personas ajenas a la oficina. 
-                      Se recomienda realizar un respaldo al menos una vez por semana.
-                    </p>
-                  </div>
-               </div>
             </div>
 
           </div>
         </main>
       </div>
+
+      {/* Modal Confirmación Exportar (reemplazo seguro de window.confirm) */}
+      {showConfirmExport && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-2xl max-w-md w-full p-6 flex flex-col gap-4 animate-in fade-in zoom-in-95">
+            <div className="flex items-center gap-3 text-blue-600">
+              <span className="material-symbols-outlined text-3xl">cloud_download</span>
+              <h4 className="text-base font-black text-slate-900 dark:text-white uppercase">
+                Descargar Respaldo Completo
+              </h4>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              Se compilarán todos los datos del sistema en un archivo JSON descargable en tu navegador.
+            </p>
+            <div className="flex justify-end gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowConfirmExport(false)}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={executeExport}
+                className="px-5 py-2 rounded-xl bg-primary hover:bg-blue-600 text-white text-xs font-black uppercase shadow-sm"
+              >
+                Confirmar y Descargar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Confirmación Importación Total (reemplazo seguro de window.confirm) */}
+      {showConfirmTotalImport && selectedImportFile && (
+        <div className="fixed inset-0 bg-slate-900/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-red-200 dark:border-red-900 shadow-2xl max-w-lg w-full p-6 flex flex-col gap-4 animate-in fade-in zoom-in-95">
+            <div className="flex items-center gap-3 text-red-600">
+              <span className="material-symbols-outlined text-3xl">warning</span>
+              <h4 className="text-base font-black text-slate-900 dark:text-white uppercase">
+                Confirmar Restauración Total de la Base
+              </h4>
+            </div>
+            <div className="text-xs text-slate-600 dark:text-slate-300 space-y-2 leading-relaxed">
+              <p>
+                Estás a punto de restaurar <strong>toda la base de datos</strong> desde el archivo:
+              </p>
+              <div className="font-mono text-xs p-2 bg-slate-100 dark:bg-slate-800 rounded font-bold text-slate-800 dark:text-slate-200">
+                {selectedImportFile.name}
+              </div>
+              <p className="text-red-600 dark:text-red-400 font-bold">
+                ⚠️ Si solo necesitas recuperar un expediente que fue eliminado por error hace dos semanas, debes cancelar y utilizar la "Recuperación Selectiva" para no sobreescribir ni perder el trabajo realizado en estos últimos 14 días.
+              </p>
+            </div>
+            <div className="flex justify-end gap-3 pt-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowConfirmTotalImport(false);
+                  setSelectedImportFile(null);
+                }}
+                className="px-4 py-2.5 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                Cancelar (Recomendado si solo perdiste un caso)
+              </button>
+              <button
+                type="button"
+                onClick={executeTotalImport}
+                className="px-5 py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-black uppercase shadow-sm"
+              >
+                Sobrescribir Toda la Base
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
     </div>
   );
 };

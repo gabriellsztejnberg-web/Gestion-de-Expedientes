@@ -16,9 +16,8 @@ import {
   where,
   getDoc
 } from 'firebase/firestore';
-import { Case, Instancia, InstanciaId, TimelineEvent, User, Mail, MOI, PlanEmergencia, EmpresaControlDerrame, AnexoTipo, ANEXOS, PizarraNote, PrioridadExpediente } from '../types';
+import { Case, Instancia, InstanciaId, TimelineEvent, User, Mail, MOI, PlanEmergencia, EmpresaControlDerrame, AnexoTipo, ANEXOS, PizarraNote, PrioridadExpediente, getEffectivePriority } from '../types';
 import { analyzeExpedienteHistory } from '../services/geminiService'; // Importamos servicio IA
-import { getEffectivePriority } from '../components/ExpedientesKpiCards';
 import { SelectiveBackupRestore } from '../components/SelectiveBackupRestore';
 
 const INSTANCIAS: Instancia[] = [
@@ -1141,16 +1140,14 @@ export const Expedientes: React.FC = () => {
                         <span>Nuevo MOI</span>
                     </button>
                 )}
-                {!isSuperior && (
-                  <button 
-                    onClick={() => setIsSelectiveRestoreOpen(true)} 
-                    className="flex items-center gap-1.5 rounded-lg h-10 px-3 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold uppercase transition-all border border-slate-200 dark:border-slate-700 shadow-sm"
-                    title="Recuperar un expediente eliminado desde un archivo de backup semanal sin sobreescribir el resto"
-                  >
-                    <span className="material-symbols-outlined text-[18px] text-emerald-600">settings_backup_restore</span>
-                    <span className="hidden sm:inline">Recuperar de Backup</span>
-                  </button>
-                )}
+                <button 
+                  onClick={() => setIsSelectiveRestoreOpen(true)} 
+                  className="flex items-center gap-1.5 rounded-lg h-10 px-3.5 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 text-xs font-black uppercase transition-all border border-emerald-200 dark:border-emerald-800 shadow-sm"
+                  title="Recuperar un expediente eliminado desde un archivo de backup semanal sin sobreescribir el resto"
+                >
+                  <span className="material-symbols-outlined text-[18px] text-emerald-600">settings_backup_restore</span>
+                  <span>Recuperar de Backup</span>
+                </button>
                 {!isSuperior && (
                   <button onClick={() => { setEditingExp({ tramite: 'Iniciación', asignadoA: 'buzon', prioridad: 'media' }); setIsModalOpen(true); }} className="flex items-center gap-2 rounded-lg h-10 px-4 bg-primary text-white text-xs font-black uppercase shadow-lg hover:bg-blue-600 transition-all">
                   <span className="material-symbols-outlined text-[18px]">add_circle</span>
